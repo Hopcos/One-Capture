@@ -180,6 +180,9 @@ window.addEventListener("DOMContentLoaded", async () => {
       console.warn("Failed to unminimize window on recording-stopped:", e);
     }
   });
+  await listen<string>("recording-error", (event) => {
+    showToast(t("toast_stop_failed") + event.payload, "error", 8000);
+  });
   await listen("media-deleted", () => {
     loadMediaGallery();
     showToast("文件已删除", "info");
@@ -962,8 +965,9 @@ async function stopActiveRecording() {
     await loadMediaGallery();
     showToast(`${t("toast_recording_finished")} (${result.duration})`, "success", 4000);
   } catch (err) {
+    // The "recording-error" event listener shows the toast (also covers floating-bar stops)
+    console.error("Stop recording failed:", err);
     resetRecordingUI();
-    showToast(t("toast_stop_failed") + err, "error");
   }
 }
 

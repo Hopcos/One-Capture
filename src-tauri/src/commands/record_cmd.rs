@@ -79,9 +79,9 @@ pub fn stop_recording(
     app: AppHandle,
     pipeline: State<'_, RecorderPipeline>,
 ) -> Result<StopResult, String> {
-    let (path, duration, size_bytes) = pipeline.stop()?;
+    let stop_result = pipeline.stop();
 
-    // Hide desktop floating bar
+    // Hide desktop floating bar (also when stopping failed, otherwise it would linger)
     if let Some(float_win) = app.get_webview_window("floating") {
         let _ = float_win.hide();
     }
@@ -93,17 +93,25 @@ pub fn stop_recording(
         let _ = main_win.set_focus();
     }
 
-    let res = StopResult {
-        path: path.clone(),
-        duration,
-        size_bytes,
-    };
+    match stop_result {
+        Ok((path, duration, size_bytes)) => {
+            // Emit events to update media history and reset buttons in main window
+            let _ = app.emit("media-saved", &path);
+            let _ = app.emit("recording-stopped", ());
 
-    // Emit events to update media history and reset buttons in main window
-    let _ = app.emit("media-saved", &path);
-    let _ = app.emit("recording-stopped", ());
-
-    Ok(res)
+            Ok(StopResult {
+                path,
+                duration,
+                size_bytes,
+            })
+        }
+        Err(err) => {
+            // Let every window (incl. floating-bar-initiated stops) reset and show the reason
+            let _ = app.emit("recording-stopped", ());
+            let _ = app.emit("recording-error", &err);
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]

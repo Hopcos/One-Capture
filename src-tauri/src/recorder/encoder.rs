@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use crate::capture::ScreenRect;
-use crate::audio::{AudioSourceMode, get_default_mic_name, get_default_speaker_name};
+use crate::audio::{detect_audio_availability, AudioSourceMode, get_default_mic_name, get_default_speaker_name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoFormat {
@@ -148,6 +148,59 @@ pub fn find_ffmpeg_binary() -> Result<PathBuf, String> {
     Err("FFmpeg executable was not found. Please install FFmpeg or set it in PATH.".to_string())
 }
 
+fn push_log_args(args: &mut Vec<String>) {
+    for a in ["-hide_banner", "-loglevel", "warning", "-nostats"] {
+        args.push(a.to_string());
+    }
+}
+
+/// Downgrade the requested audio source mode to what this machine can actually capture,
+/// instead of letting ffmpeg fail to open a missing DirectShow device.
+/// If availability could not be determined, the requested mode is kept unchanged.
+///
+/// `audio_only`: for a pure audio recording, having no usable source is an error
+/// (a silent file is never what the user wants); for screen recording it falls back to mute.
+pub fn resolve_audio_mode(
+    requested: AudioSourceMode,
+    audio_only: bool,
+) -> Result<AudioSourceMode, String> {
+    if requested == AudioSourceMode::Mute {
+        return Ok(requested);
+    }
+
+    let avail = detect_audio_availability();
+    let has_mic = avail.mic.unwrap_or(true);
+    let has_loopback = avail.loopback.unwrap_or(true);
+
+    let resolved = match (requested, has_mic, has_loopback) {
+        (AudioSourceMode::BothMixed, true, true) => AudioSourceMode::BothMixed,
+        (AudioSourceMode::BothMixed, true, false) => AudioSourceMode::MicOnly,
+        (AudioSourceMode::BothMixed, false, true) => AudioSourceMode::SpeakerOnly,
+        (AudioSourceMode::MicOnly, true, _) => AudioSourceMode::MicOnly,
+        (AudioSourceMode::SpeakerOnly, _, true) => AudioSourceMode::SpeakerOnly,
+        _ => AudioSourceMode::Mute,
+    };
+
+    if resolved == AudioSourceMode::Mute && audio_only {
+        let reason = match requested {
+            AudioSourceMode::MicOnly => "未检测到麦克风设备",
+            AudioSourceMode::SpeakerOnly => {
+                "未检测到系统声音采集设备（需要启用“立体声混音”或安装 virtual-audio-capturer）"
+            }
+            _ => "未检测到可用的音频采集设备",
+        };
+        return Err(reason.to_string());
+    }
+
+    if resolved != requested {
+        eprintln!(
+            "[recorder] audio mode {:?} unavailable on this machine, using {:?}",
+            requested, resolved
+        );
+    }
+    Ok(resolved)
+}
+
 /// Construct FFmpeg argument list for screen recording
 pub fn build_screen_recording_args(
     options: &VideoRecordOptions,
@@ -155,8 +208,9 @@ pub fn build_screen_recording_args(
 ) -> Vec<String> {
     let mut args = Vec::new();
 
-    // Overwrite without asking
+    // Overwrite without asking; keep stderr terse (it is written to a per-recording log file)
     args.push("-y".to_string());
+    push_log_args(&mut args);
 
     let mic_name = get_default_mic_name();
     let speaker_name = get_default_speaker_name();
@@ -172,8 +226,6 @@ pub fn build_screen_recording_args(
             video_input_idx = 0;
         }
         AudioSourceMode::MicOnly => {
-            args.push("-thread_queue_size".to_string());
-            args.push("1024".to_string());
             args.push("-f".to_string());
             args.push("dshow".to_string());
             args.push("-i".to_string());
@@ -182,8 +234,6 @@ pub fn build_screen_recording_args(
             has_audio_stream = true;
         }
         AudioSourceMode::SpeakerOnly => {
-            args.push("-thread_queue_size".to_string());
-            args.push("1024".to_string());
             args.push("-f".to_string());
             args.push("dshow".to_string());
             args.push("-i".to_string());
@@ -192,15 +242,11 @@ pub fn build_screen_recording_args(
             has_audio_stream = true;
         }
         AudioSourceMode::BothMixed => {
-            args.push("-thread_queue_size".to_string());
-            args.push("1024".to_string());
             args.push("-f".to_string());
             args.push("dshow".to_string());
             args.push("-i".to_string());
             args.push(format!("audio={}", speaker_name));
 
-            args.push("-thread_queue_size".to_string());
-            args.push("1024".to_string());
             args.push("-f".to_string());
             args.push("dshow".to_string());
             args.push("-i".to_string());
@@ -212,8 +258,6 @@ pub fn build_screen_recording_args(
     }
 
     // Video capture input via Windows GDI grabber
-    args.push("-thread_queue_size".to_string());
-    args.push("1024".to_string());
     args.push("-f".to_string());
     args.push("gdigrab".to_string());
     args.push("-draw_mouse".to_string());
@@ -358,6 +402,7 @@ pub fn build_audio_recording_args(
 ) -> Vec<String> {
     let mut args = Vec::new();
     args.push("-y".to_string());
+    push_log_args(&mut args);
 
     let mic_name = get_default_mic_name();
     let speaker_name = get_default_speaker_name();
