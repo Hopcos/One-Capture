@@ -180,6 +180,10 @@ window.addEventListener("DOMContentLoaded", async () => {
       console.warn("Failed to unminimize window on recording-stopped:", e);
     }
   });
+  // The requested audio source was downgraded (e.g. mixed -> mic only): never do that silently
+  await listen<string>("recording-notice", (event) => {
+    showToast(t(event.payload), "info", 7000);
+  });
   await listen<string>("recording-error", (event) => {
     showToast(t("toast_stop_failed") + event.payload, "error", 8000);
   });

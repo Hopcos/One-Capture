@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioDevice {
@@ -9,10 +11,46 @@ pub struct AudioDevice {
     pub is_input: bool,
 }
 
+/// DirectShow devices that capture what the PC is playing rather than a physical microphone:
+/// virtual capturers, loopback devices and the sound card's "Stereo Mix".
+pub fn is_system_loopback_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("capturer")
+        || n.contains("loopback")
+        || n.contains("stereo mix")
+        || n.contains("what u hear")
+        || n.contains("what you hear")
+        || n.contains("wave out mix")
+        || n.contains("立体声混音")
+        || n.contains("混音")
+        || n.contains("扬声器")
+}
+
+type DshowDevices = Option<(Vec<AudioDevice>, Vec<AudioDevice>)>;
+
+/// Enumerating spawns ffmpeg (~0.3s); a recording start asks several times, so cache briefly.
+fn enumerate_dshow_audio() -> DshowDevices {
+    static CACHE: Mutex<Option<(Instant, DshowDevices)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(5);
+
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = enumerate_dshow_audio_uncached();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
 /// Query DirectShow audio devices via ffmpeg and split them into (microphones, system loopback).
 /// Returns `None` if ffmpeg could not be run at all, so callers can tell "no devices" apart
 /// from "could not enumerate".
-fn enumerate_dshow_audio() -> Option<(Vec<AudioDevice>, Vec<AudioDevice>)> {
+fn enumerate_dshow_audio_uncached() -> Option<(Vec<AudioDevice>, Vec<AudioDevice>)> {
     let ffmpeg = crate::recorder::find_ffmpeg_binary().ok()?;
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]);
@@ -33,9 +71,7 @@ fn enumerate_dshow_audio() -> Option<(Vec<AudioDevice>, Vec<AudioDevice>)> {
         if let Some(idx) = line.find("\" (audio)") {
             if let Some(start) = line[..idx].rfind('"') {
                 let dev_name = line[start + 1..idx].to_string();
-                let is_capturer = dev_name.to_lowercase().contains("capturer")
-                    || dev_name.to_lowercase().contains("loopback")
-                    || dev_name.to_lowercase().contains("扬声器");
+                let is_capturer = is_system_loopback_name(&dev_name);
 
                 if is_capturer {
                     outputs.push(AudioDevice {

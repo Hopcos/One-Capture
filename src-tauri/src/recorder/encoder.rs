@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use crate::capture::ScreenRect;
-use crate::audio::{detect_audio_availability, AudioSourceMode, get_default_mic_name, get_default_speaker_name};
+use crate::audio::{
+    detect_audio_availability, get_default_mic_name, get_default_speaker_name, AudioSourceMode,
+    LoopbackFeed,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoFormat {
@@ -154,39 +157,66 @@ fn push_log_args(args: &mut Vec<String>) {
     }
 }
 
+/// Why the audio source that was asked for is not what ends up being recorded.
+/// The UI maps `code()` to a translated notice so the user is never silently short-changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioNotice {
+    /// Mixed mode requested but no system-sound source: only the microphone is recorded
+    MicOnlyNoSystemSound,
+    /// Mixed mode requested but no microphone: only system sound is recorded
+    SystemSoundOnlyNoMic,
+    /// Nothing usable: screen recorded without audio
+    MutedNoSource,
+}
+
+impl AudioNotice {
+    pub fn code(&self) -> &'static str {
+        match self {
+            AudioNotice::MicOnlyNoSystemSound => "audio_fallback_mic_only",
+            AudioNotice::SystemSoundOnlyNoMic => "audio_fallback_system_only",
+            AudioNotice::MutedNoSource => "audio_fallback_mute",
+        }
+    }
+}
+
 /// Downgrade the requested audio source mode to what this machine can actually capture,
-/// instead of letting ffmpeg fail to open a missing DirectShow device.
+/// instead of letting ffmpeg fail to open a missing device.
 /// If availability could not be determined, the requested mode is kept unchanged.
 ///
+/// `native_loopback`: the built-in WASAPI loopback capture is running, so system sound is
+/// available regardless of what DirectShow exposes.
 /// `audio_only`: for a pure audio recording, having no usable source is an error
 /// (a silent file is never what the user wants); for screen recording it falls back to mute.
 pub fn resolve_audio_mode(
     requested: AudioSourceMode,
     audio_only: bool,
-) -> Result<AudioSourceMode, String> {
+    native_loopback: bool,
+) -> Result<(AudioSourceMode, Option<AudioNotice>), String> {
     if requested == AudioSourceMode::Mute {
-        return Ok(requested);
+        return Ok((requested, None));
     }
 
     let avail = detect_audio_availability();
     let has_mic = avail.mic.unwrap_or(true);
-    let has_loopback = avail.loopback.unwrap_or(true);
+    let has_loopback = native_loopback || avail.loopback.unwrap_or(true);
 
-    let resolved = match (requested, has_mic, has_loopback) {
-        (AudioSourceMode::BothMixed, true, true) => AudioSourceMode::BothMixed,
-        (AudioSourceMode::BothMixed, true, false) => AudioSourceMode::MicOnly,
-        (AudioSourceMode::BothMixed, false, true) => AudioSourceMode::SpeakerOnly,
-        (AudioSourceMode::MicOnly, true, _) => AudioSourceMode::MicOnly,
-        (AudioSourceMode::SpeakerOnly, _, true) => AudioSourceMode::SpeakerOnly,
-        _ => AudioSourceMode::Mute,
+    let (resolved, notice) = match (requested, has_mic, has_loopback) {
+        (AudioSourceMode::BothMixed, true, true) => (AudioSourceMode::BothMixed, None),
+        (AudioSourceMode::BothMixed, true, false) => {
+            (AudioSourceMode::MicOnly, Some(AudioNotice::MicOnlyNoSystemSound))
+        }
+        (AudioSourceMode::BothMixed, false, true) => {
+            (AudioSourceMode::SpeakerOnly, Some(AudioNotice::SystemSoundOnlyNoMic))
+        }
+        (AudioSourceMode::MicOnly, true, _) => (AudioSourceMode::MicOnly, None),
+        (AudioSourceMode::SpeakerOnly, _, true) => (AudioSourceMode::SpeakerOnly, None),
+        _ => (AudioSourceMode::Mute, Some(AudioNotice::MutedNoSource)),
     };
 
     if resolved == AudioSourceMode::Mute && audio_only {
         let reason = match requested {
             AudioSourceMode::MicOnly => "未检测到麦克风设备",
-            AudioSourceMode::SpeakerOnly => {
-                "未检测到系统声音采集设备（需要启用“立体声混音”或安装 virtual-audio-capturer）"
-            }
+            AudioSourceMode::SpeakerOnly => "无法采集系统声音（未找到可用的输出设备）",
             _ => "未检测到可用的音频采集设备",
         };
         return Err(reason.to_string());
@@ -198,13 +228,66 @@ pub fn resolve_audio_mode(
             requested, resolved
         );
     }
-    Ok(resolved)
+    Ok((resolved, notice))
 }
 
-/// Construct FFmpeg argument list for screen recording
+/// System-sound input: the native WASAPI loopback feed when we have one, otherwise a
+/// DirectShow loopback device (Stereo Mix / virtual-audio-capturer) by name.
+fn push_system_audio_input(args: &mut Vec<String>, feed: Option<&LoopbackFeed>, dshow_name: &str) {
+    if let Some(f) = feed {
+        // Raw interleaved stereo f32 over local TCP. Tiny probe: the stream is real-time paced,
+        // so letting ffmpeg "analyze" it for seconds would only delay the start.
+        for a in ["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ac", "2"] {
+            args.push(a.to_string());
+        }
+        args.push("-ar".to_string());
+        args.push(f.sample_rate.to_string());
+        args.push("-i".to_string());
+        args.push(format!("tcp://127.0.0.1:{}", f.port));
+    } else {
+        args.push("-f".to_string());
+        args.push("dshow".to_string());
+        args.push("-i".to_string());
+        args.push(format!("audio={}", dshow_name));
+    }
+}
+
+fn push_mic_input(args: &mut Vec<String>, mic_name: &str) {
+    args.push("-f".to_string());
+    args.push("dshow".to_string());
+    args.push("-i".to_string());
+    args.push(format!("audio={}", mic_name));
+}
+
+/// Mix the system-sound input and the microphone input into `[aout]`.
+///
+/// - `apad` keeps both inputs flowing through silence so a quiet source never stalls the output.
+/// - `amix` divides every input by the input count; `volume=2` undoes that so system sound and
+///   voice keep their natural level instead of each being 6 dB quieter.
+/// - `alimiter` (with `level=0`, i.e. no auto-normalizing) catches the occasional sum > 0 dBFS.
+fn both_mixed_filter(sys_idx: usize, mic_idx: usize) -> String {
+    format!(
+        "[{s}:a]aresample=async=1000:first_pts=0,apad[a1];\
+         [{m}:a]aresample=async=1000:first_pts=0,apad[a2];\
+         [a1][a2]amix=inputs=2:duration=first:dropout_transition=0,volume=2,alimiter=limit=0.97:level=0[aout]",
+        s = sys_idx,
+        m = mic_idx
+    )
+}
+
+/// Construct FFmpeg argument list for screen recording (system sound via DirectShow by name)
 pub fn build_screen_recording_args(
     options: &VideoRecordOptions,
     output_file: &str,
+) -> Vec<String> {
+    build_screen_recording_args_with(options, output_file, None)
+}
+
+/// Like [`build_screen_recording_args`], taking system sound from the native loopback feed.
+pub fn build_screen_recording_args_with(
+    options: &VideoRecordOptions,
+    output_file: &str,
+    loopback: Option<&LoopbackFeed>,
 ) -> Vec<String> {
     let mut args = Vec::new();
 
@@ -215,49 +298,38 @@ pub fn build_screen_recording_args(
     let mic_name = get_default_mic_name();
     let speaker_name = get_default_speaker_name();
     let mut has_audio_stream = false;
-    let video_input_idx: usize;
+
+    // Input indexes, filled in as inputs are added
+    let mut next_idx = 0usize;
+    let mut mic_idx = 0usize;
+    let mut sys_idx = 0usize;
+
+    let need_mic = matches!(options.audio_mode, AudioSourceMode::MicOnly | AudioSourceMode::BothMixed);
+    let need_sys = matches!(options.audio_mode, AudioSourceMode::SpeakerOnly | AudioSourceMode::BothMixed);
+    // Native loopback is a raw PCM stream over TCP that starts flowing the moment ffmpeg
+    // connects; it must be opened LAST so its first sample lines up with the first video frame.
+    let sys_is_tcp = need_sys && loopback.is_some();
 
     // DirectShow audio inputs MUST precede gdigrab desktop input so DirectShow clock
     // acts as the real-time master clock. If gdigrab is input 0, gdigrab's Unix epoch
     // wallclock timestamp causes FFmpeg to choke waiting for DirectShow to catch up 56 years,
     // resulting in severe video stuttering (only 1 frame every few seconds).
-    match options.audio_mode {
-        AudioSourceMode::Mute => {
-            video_input_idx = 0;
-        }
-        AudioSourceMode::MicOnly => {
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", mic_name));
-            video_input_idx = 1;
-            has_audio_stream = true;
-        }
-        AudioSourceMode::SpeakerOnly => {
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", speaker_name));
-            video_input_idx = 1;
-            has_audio_stream = true;
-        }
-        AudioSourceMode::BothMixed => {
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", speaker_name));
-
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", mic_name));
-
-            video_input_idx = 2;
-            has_audio_stream = true;
-        }
+    if need_sys && !sys_is_tcp {
+        sys_idx = next_idx;
+        next_idx += 1;
+        push_system_audio_input(&mut args, None, &speaker_name);
+        has_audio_stream = true;
+    }
+    if need_mic {
+        mic_idx = next_idx;
+        next_idx += 1;
+        push_mic_input(&mut args, &mic_name);
+        has_audio_stream = true;
     }
 
     // Video capture input via Windows GDI grabber
+    let video_input_idx = next_idx;
+    next_idx += 1;
     args.push("-f".to_string());
     args.push("gdigrab".to_string());
     args.push("-draw_mouse".to_string());
@@ -281,6 +353,12 @@ pub fn build_screen_recording_args(
     args.push("-i".to_string());
     args.push("desktop".to_string());
 
+    if sys_is_tcp {
+        sys_idx = next_idx;
+        push_system_audio_input(&mut args, loopback, &speaker_name);
+        has_audio_stream = true;
+    }
+
     // Audio stream mapping & filters
     match options.audio_mode {
         AudioSourceMode::Mute => {
@@ -289,17 +367,17 @@ pub fn build_screen_recording_args(
             args.push(format!("{}:v", video_input_idx));
         }
         AudioSourceMode::MicOnly | AudioSourceMode::SpeakerOnly => {
+            let audio_idx = if options.audio_mode == AudioSourceMode::MicOnly { mic_idx } else { sys_idx };
             args.push("-af".to_string());
             args.push("aresample=async=1000:first_pts=0".to_string());
             args.push("-map".to_string());
             args.push(format!("{}:v", video_input_idx));
             args.push("-map".to_string());
-            args.push("0:a".to_string());
+            args.push(format!("{}:a", audio_idx));
         }
         AudioSourceMode::BothMixed => {
-            // Continuous silence padding on both inputs so idle loopback never freezes the video pipeline
             args.push("-filter_complex".to_string());
-            args.push("[0:a]aresample=async=1000:first_pts=0,apad[a1];[1:a]aresample=async=1000:first_pts=0,apad[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=0[aout]".to_string());
+            args.push(both_mixed_filter(sys_idx, mic_idx));
             args.push("-map".to_string());
             args.push(format!("{}:v", video_input_idx));
             args.push("-map".to_string());
@@ -395,10 +473,19 @@ pub fn build_screen_recording_args(
     args
 }
 
-/// Construct FFmpeg argument list for pure audio recording
+/// Construct FFmpeg argument list for pure audio recording (system sound via DirectShow by name)
 pub fn build_audio_recording_args(
     options: &AudioRecordOptions,
     output_file: &str,
+) -> Vec<String> {
+    build_audio_recording_args_with(options, output_file, None)
+}
+
+/// Like [`build_audio_recording_args`], taking system sound from the native loopback feed.
+pub fn build_audio_recording_args_with(
+    options: &AudioRecordOptions,
+    output_file: &str,
+    loopback: Option<&LoopbackFeed>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     args.push("-y".to_string());
@@ -409,30 +496,24 @@ pub fn build_audio_recording_args(
 
     match options.audio_mode {
         AudioSourceMode::MicOnly => {
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", mic_name));
+            push_mic_input(&mut args, &mic_name);
         }
         AudioSourceMode::SpeakerOnly => {
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", speaker_name));
+            push_system_audio_input(&mut args, loopback, &speaker_name);
         }
         AudioSourceMode::BothMixed => {
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", speaker_name));
-
-            args.push("-f".to_string());
-            args.push("dshow".to_string());
-            args.push("-i".to_string());
-            args.push(format!("audio={}", mic_name));
-
-            args.push("-filter_complex".to_string());
-            args.push("[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[aout]".to_string());
+            // Native loopback (raw PCM over TCP) goes last so it starts in step with the mic
+            if loopback.is_some() {
+                push_mic_input(&mut args, &mic_name);
+                push_system_audio_input(&mut args, loopback, &speaker_name);
+                args.push("-filter_complex".to_string());
+                args.push(both_mixed_filter(1, 0));
+            } else {
+                push_system_audio_input(&mut args, None, &speaker_name);
+                push_mic_input(&mut args, &mic_name);
+                args.push("-filter_complex".to_string());
+                args.push(both_mixed_filter(0, 1));
+            }
             args.push("-map".to_string());
             args.push("[aout]".to_string());
         }

@@ -3,9 +3,8 @@ pub mod pipeline;
 pub mod timer;
 
 pub use encoder::{
-    resolve_audio_mode,
-    find_ffmpeg_binary, AudioFormat, AudioRecordOptions, VideoCodec, VideoFormat,
-    VideoRecordOptions,
+    find_ffmpeg_binary, resolve_audio_mode, AudioFormat, AudioNotice, AudioRecordOptions,
+    VideoCodec, VideoFormat, VideoRecordOptions,
 };
-pub use pipeline::{ActiveRecording, RecorderPipeline};
+pub use pipeline::{ActiveRecording, RecorderPipeline, StartedRecording};
 pub use timer::{RecordingStatus, RecordingTimer};

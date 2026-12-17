@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use chrono::Local;
 
+use crate::audio::{AudioSourceMode, LoopbackCapture};
 use super::encoder::{
-    build_audio_recording_args, build_screen_recording_args, find_ffmpeg_binary,
-    resolve_audio_mode, AudioRecordOptions, VideoRecordOptions,
+    build_audio_recording_args_with, build_screen_recording_args_with, find_ffmpeg_binary,
+    resolve_audio_mode, AudioNotice, AudioRecordOptions, VideoRecordOptions,
 };
 use super::timer::{RecordingStatus, RecordingTimer};
 
@@ -19,6 +20,36 @@ pub struct ActiveRecording {
     pub is_video: bool,
     /// ffmpeg's stderr for this session; kept on failure so the cause can be inspected
     pub log_path: PathBuf,
+    /// Native system-sound capture feeding ffmpeg; stopped when the recording is dropped
+    pub loopback: Option<LoopbackCapture>,
+}
+
+/// Result of starting a recording
+pub struct StartedRecording {
+    pub path: String,
+    /// Set when the audio source had to be downgraded (e.g. no way to capture system sound)
+    pub notice: Option<AudioNotice>,
+}
+
+/// Decide which audio sources a session really gets. Starts the native system-sound capture when
+/// the mode needs it, and drops it again if the resolved mode does not.
+fn prepare_audio(
+    requested: AudioSourceMode,
+    audio_only: bool,
+) -> Result<(AudioSourceMode, Option<AudioNotice>, Option<LoopbackCapture>), String> {
+    let mut loopback = None;
+    if matches!(requested, AudioSourceMode::SpeakerOnly | AudioSourceMode::BothMixed) {
+        match LoopbackCapture::start() {
+            Ok(c) => loopback = Some(c),
+            Err(e) => eprintln!("[recorder] native system-sound capture unavailable: {}", e),
+        }
+    }
+
+    let (mode, notice) = resolve_audio_mode(requested, audio_only, loopback.is_some())?;
+    if !matches!(mode, AudioSourceMode::SpeakerOnly | AudioSourceMode::BothMixed) {
+        loopback = None;
+    }
+    Ok((mode, notice, loopback))
 }
 
 /// How long to wait after spawning to make sure ffmpeg did not die on startup
@@ -49,7 +80,7 @@ fn describe_exit(status: &ExitStatus) -> String {
 }
 
 /// Spawn ffmpeg with stderr redirected to a log file and verify it survives startup.
-fn spawn_ffmpeg(args: &[String], is_video: bool) -> Result<(Child, PathBuf), String> {
+fn spawn_ffmpeg(args: &[String], is_video: bool, output_path: &str) -> Result<(Child, PathBuf), String> {
     let ffmpeg_bin = find_ffmpeg_binary()?;
 
     let kind = if is_video { "video" } else { "audio" };
@@ -80,7 +111,9 @@ fn spawn_ffmpeg(args: &[String], is_video: bool) -> Result<(Child, PathBuf), Str
         .map_err(|e| format!("Failed to spawn recording engine: {}", e))?;
 
     // If ffmpeg cannot open an input / parse its options it exits within a moment.
-    // Surface that now instead of pretending to record.
+    // Surface that now instead of pretending to record. ffmpeg creates the output file only after
+    // every input opened successfully, so its appearance means startup worked and we can return
+    // right away (keeps the on-screen timer in step with what is actually being recorded).
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(STARTUP_CHECK_MS) {
         if let Ok(Some(status)) = child.try_wait() {
@@ -88,7 +121,10 @@ fn spawn_ffmpeg(args: &[String], is_video: bool) -> Result<(Child, PathBuf), Str
             let _ = std::fs::remove_file(&log_path);
             return Err(format!("录制引擎启动失败（{}）：{}", describe_exit(&status), detail));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if std::path::Path::new(output_path).exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     Ok((child, log_path))
@@ -111,7 +147,7 @@ impl RecorderPipeline {
         &self,
         options: VideoRecordOptions,
         output_dir: &str,
-    ) -> Result<String, String> {
+    ) -> Result<StartedRecording, String> {
         let mut guard = self.active.lock().map_err(|e| e.to_string())?;
         if guard.is_some() {
             return Err("A recording session is already active!".to_string());
@@ -132,10 +168,15 @@ impl RecorderPipeline {
         };
 
         let mut options = options;
-        options.audio_mode = resolve_audio_mode(options.audio_mode, false)?;
-        let args = build_screen_recording_args(&options, &output_path);
+        let (mode, notice, loopback) = prepare_audio(options.audio_mode, false)?;
+        options.audio_mode = mode;
+        let args = build_screen_recording_args_with(
+            &options,
+            &output_path,
+            loopback.as_ref().map(|c| &c.feed),
+        );
 
-        let (child, log_path) = spawn_ffmpeg(&args, true)?;
+        let (child, log_path) = spawn_ffmpeg(&args, true, &output_path)?;
 
         let mut timer = RecordingTimer::new(options.time_limit_seconds);
         timer.start();
@@ -146,9 +187,10 @@ impl RecorderPipeline {
             timer,
             is_video: true,
             log_path,
+            loopback,
         });
 
-        Ok(output_path)
+        Ok(StartedRecording { path: output_path, notice })
     }
 
     /// Start an audio recording session
@@ -156,7 +198,7 @@ impl RecorderPipeline {
         &self,
         options: AudioRecordOptions,
         output_dir: &str,
-    ) -> Result<String, String> {
+    ) -> Result<StartedRecording, String> {
         let mut guard = self.active.lock().map_err(|e| e.to_string())?;
         if guard.is_some() {
             return Err("A recording session is already active!".to_string());
@@ -176,10 +218,15 @@ impl RecorderPipeline {
         };
 
         let mut options = options;
-        options.audio_mode = resolve_audio_mode(options.audio_mode, true)?;
-        let args = build_audio_recording_args(&options, &output_path);
+        let (mode, notice, loopback) = prepare_audio(options.audio_mode, true)?;
+        options.audio_mode = mode;
+        let args = build_audio_recording_args_with(
+            &options,
+            &output_path,
+            loopback.as_ref().map(|c| &c.feed),
+        );
 
-        let (child, log_path) = spawn_ffmpeg(&args, false)?;
+        let (child, log_path) = spawn_ffmpeg(&args, false, &output_path)?;
 
         let mut timer = RecordingTimer::new(options.time_limit_seconds);
         timer.start();
@@ -190,9 +237,10 @@ impl RecorderPipeline {
             timer,
             is_video: false,
             log_path,
+            loopback,
         });
 
-        Ok(output_path)
+        Ok(StartedRecording { path: output_path, notice })
     }
 
     /// Pause the active recording

@@ -25,7 +25,7 @@ pub async fn start_screen_record(
     options: VideoRecordOptions,
 ) -> Result<String, String> {
     let settings = AppSettings::load();
-    let path = pipeline.start_screen_recording(options, &settings.output_dir)?;
+    let started = pipeline.start_screen_recording(options, &settings.output_dir)?;
 
     // Automatically minimize main window so recording doesn't capture the app window
     if let Some(main_win) = app.get_webview_window("main") {
@@ -41,7 +41,12 @@ pub async fn start_screen_record(
         }
     }
 
-    Ok(path)
+    // Tell the user when the audio source was downgraded instead of failing silently
+    if let Some(notice) = started.notice {
+        let _ = app.emit("recording-notice", notice.code());
+    }
+
+    Ok(started.path)
 }
 
 #[tauri::command]
@@ -51,7 +56,7 @@ pub async fn start_audio_record(
     options: AudioRecordOptions,
 ) -> Result<String, String> {
     let settings = AppSettings::load();
-    let path = pipeline.start_audio_recording(options, &settings.output_dir)?;
+    let started = pipeline.start_audio_recording(options, &settings.output_dir)?;
 
     if let Some(float_win) = app.get_webview_window("floating") {
         if settings.floating_bar_enabled {
@@ -61,7 +66,12 @@ pub async fn start_audio_record(
         }
     }
 
-    Ok(path)
+    // Tell the user when the audio source was downgraded instead of failing silently
+    if let Some(notice) = started.notice {
+        let _ = app.emit("recording-notice", notice.code());
+    }
+
+    Ok(started.path)
 }
 
 #[tauri::command]
